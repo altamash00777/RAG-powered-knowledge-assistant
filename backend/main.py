@@ -1,98 +1,137 @@
 
+import os
+import shutil
+from pathlib import Path
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from services.pdf_processor import extract_text_from_pdf
 from services.text_chunker import split_text
 from services.embedding_service import generate_embeddings
-from services.vector_store import store_embeddings, collection
+from services.vector_store import store_embeddings
 from services.retrieval_service import retrieve_relevant_chunks
 from services.llm_service import generate_answer
-from fastapi.middleware.cors import CORSMiddleware
 
-import shutil
-import os
+# Load environment variables
+load_dotenv()
 
+# App configuration
 app = FastAPI(
     title="AI Knowledge Assistant",
-    description="A basic RAG application",
+    description="RAG-based PDF Question Answering System",
     version="1.0.0"
 )
+
+# CORS configuration
+frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    frontend_url
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=list(set(allowed_origins)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+# Directories
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# Request schema for chat API
+# Request model
 class ChatRequest(BaseModel):
     question: str
 
 
+# Home endpoint
 @app.get("/")
 def home():
     return {
-        "message": "AI Knowledge Assistant API is running!"
+        "success": True,
+        "message": "AI Knowledge Assistant API is running"
     }
 
 
+# Health endpoint
 @app.get("/health")
-def health_check():
+def health():
     return {
+        "success": True,
         "status": "healthy"
     }
 
 
+# PDF upload endpoint
 @app.post("/upload-pdf")
 async def upload_pdf(file: UploadFile = File(...)):
 
-    if not file.filename.lower().endswith(".pdf"):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=400,
             detail="Only PDF files are allowed"
         )
 
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    safe_filename = Path(file.filename).name
+    file_path = UPLOAD_DIR / safe_filename
 
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    try:
+        with file_path.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
 
-    extracted_text = extract_text_from_pdf(file_path)
+        # Extract text
+        extracted_text = extract_text_from_pdf(str(file_path))
 
-    if not extracted_text.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="No readable text found in PDF"
+        if not extracted_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="No readable text found in PDF"
+            )
+
+        # Split into chunks
+        chunks = split_text(extracted_text)
+
+        # Generate embeddings
+        embeddings = generate_embeddings(chunks)
+
+        # Store in ChromaDB
+        stored_count = store_embeddings(
+            chunks,
+            embeddings,
+            safe_filename
         )
 
-    chunks = split_text(extracted_text)
+        return {
+            "success": True,
+            "message": "PDF uploaded and processed successfully",
+            "filename": safe_filename,
+            "chunks": stored_count,
+            "characters": len(extracted_text)
+        }
 
-    embeddings = generate_embeddings(chunks)
+    except HTTPException:
+        raise
 
-    total_stored = store_embeddings(
-        chunks,
-        embeddings,
-        file.filename
-    )
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"PDF processing failed: {str(e)}"
+        )
 
-    return {
-        "message": "PDF processed and stored successfully",
-        "filename": file.filename,
-        "total_characters": len(extracted_text),
-        "total_chunks": len(chunks),
-        "total_embeddings": len(embeddings),
-        "stored_chunks": total_stored,
-        "database_total_records": collection.count()
-    }
+    finally:
+        await file.close()
 
 
-# Chat API
+# Chat endpoint
 @app.post("/chat")
 def chat(request: ChatRequest):
 
@@ -105,45 +144,41 @@ def chat(request: ChatRequest):
         )
 
     try:
-
-        # Step 1: Retrieve relevant chunks
-        retrieved_chunks = retrieve_relevant_chunks(
-            question,
-            top_k=3
-        )
+        # Retrieve relevant chunks
+        retrieved_chunks = retrieve_relevant_chunks(question)
 
         if not retrieved_chunks:
             return {
+                "success": True,
                 "question": question,
-                "answer": "No relevant information found in the uploaded documents.",
+                "answer": "I could not find relevant information in the uploaded documents.",
                 "sources": []
             }
 
-        # Step 2: Generate answer
+        # Generate answer using Groq
         answer = generate_answer(
             question,
             retrieved_chunks
         )
 
-        # Step 3: Prepare source information
-        sources = []
-
-        for chunk in retrieved_chunks:
-
-            sources.append({
+        # Prepare source information
+        sources = [
+            {
                 "filename": chunk["source"],
                 "chunk_index": chunk["chunk_index"]
-            })
+            }
+            for chunk in retrieved_chunks
+        ]
 
         return {
+            "success": True,
             "question": question,
             "answer": answer,
             "sources": sources
         }
 
-    except Exception as error:
-
+    except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"RAG processing failed: {str(error)}"
+            detail=f"Chat processing failed: {str(e)}"
         )
