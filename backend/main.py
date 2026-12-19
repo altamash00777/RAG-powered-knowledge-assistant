@@ -100,9 +100,10 @@ async def upload_pdf(file: UploadFile = File(...)):
         # Split into chunks
         chunks = split_text(extracted_text)
 
-        # Generate embeddings
-        embeddings = generate_embeddings(chunks)
-
+        embeddings = generate_embeddings(
+            chunks,
+            input_type="document"
+        )
         # Store in ChromaDB
         stored_count = store_embeddings(
             chunks,

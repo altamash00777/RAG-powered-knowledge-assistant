@@ -1,12 +1,12 @@
 
 import chromadb
 
-# Create persistent ChromaDB storage
+# Initialize ChromaDB
 client = chromadb.PersistentClient(
     path="./chroma_db"
 )
 
-# Create or access our collection
+# Create or access collection
 collection = client.get_or_create_collection(
     name="knowledge_base",
     metadata={"hnsw:space": "cosine"}
@@ -31,7 +31,7 @@ def store_embeddings(text_chunks, embeddings, filename):
     collection.upsert(
         ids=ids,
         documents=text_chunks,
-        embeddings=embeddings.tolist(),
+        embeddings=embeddings,
         metadatas=metadatas
     )
 
